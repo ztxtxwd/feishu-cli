@@ -1,64 +1,48 @@
 import { execSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import puppeteer from "puppeteer-core";
+import { openSession } from "./browser/index.js";
+import type { BrowserProvider, BrowserSession } from "./browser/index.js";
 
 const LOGIN_URL =
   "https://accounts.feishu.cn/accounts/page/login?app_id=11&force_login=1&no_trap=1&redirect_uri=https%3A%2F%2Fwww.feishu.cn%2F";
 
 const QR_INIT_URL = "/accounts/qrlogin/init";
-const SCAN_TIMEOUT = 120_000; // 2 minutes for QR scan
+const SCAN_TIMEOUT = readTimeout("FEISHU_SCAN_TIMEOUT_MS", 120_000); // 2 minutes for QR scan
+const TOKEN_TIMEOUT = readTimeout("FEISHU_TOKEN_TIMEOUT_MS", 30_000);
+const NAV_TIMEOUT = readTimeout("FEISHU_NAV_TIMEOUT_MS", 45_000);
 
-const CHROME_PATHS = [
-  // macOS
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/Applications/Chromium.app/Contents/MacOS/Chromium",
-  // Linux
-  "/usr/bin/google-chrome",
-  "/usr/bin/google-chrome-stable",
-  "/usr/bin/chromium",
-  "/usr/bin/chromium-browser",
-  // Windows
-  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-];
-
-function findChrome(): string {
-  for (const p of CHROME_PATHS) {
-    if (existsSync(p)) return p;
-  }
-  // Try `which` as fallback on Unix
-  try {
-    const result = execSync("which google-chrome || which chromium || which chromium-browser", {
-      encoding: "utf-8",
-      timeout: 3_000,
-    }).trim();
-    if (result) return result;
-  } catch {}
-  throw new Error(
-    "未找到 Chrome/Chromium 浏览器，请先安装 Google Chrome",
-  );
+function readTimeout(env: string, fallback: number): number {
+  const raw = Number(process.env[env]);
+  return Number.isFinite(raw) && raw > 0 ? raw : fallback;
 }
 
-export async function loginWithQR(): Promise<string> {
-  const browser = await puppeteer.launch({
-    headless: true,
-    executablePath: findChrome(),
-    args: ["--no-sandbox", "--disable-setuid-sandbox"],
-  });
+export interface LoginOptions {
+  /** Where the browser runs: this machine or Cloudflare Browser Run. */
+  provider?: BrowserProvider;
+  /** Called once the browser is attached, before the page loads. */
+  onBrowserReady?: (session: BrowserSession) => void;
+}
+
+export async function loginWithQR(options: LoginOptions = {}): Promise<string> {
+  const session = await openSession(options.provider ?? "local");
+  options.onBrowserReady?.(session);
 
   try {
+    const browser = session.browser;
     const page = await browser.newPage();
+    await page.setViewport({ width: 1280, height: 800 }).catch(() => {});
 
     // Intercept qrlogin/init response to get token
     const tokenPromise = new Promise<string>((resolve, reject) => {
       const timer = setTimeout(
         () => reject(new Error("等待 QR token 超时")),
-        30_000,
+        TOKEN_TIMEOUT,
       );
       page.on("response", async (response) => {
         if (response.url().includes(QR_INIT_URL)) {
           try {
-            const body = await response.json();
+            const body = (await response.json()) as {
+              data?: { step_info?: { token?: string } };
+            };
             if (body?.data?.step_info?.token) {
               clearTimeout(timer);
               resolve(body.data.step_info.token);
@@ -68,7 +52,15 @@ export async function loginWithQR(): Promise<string> {
       });
     });
 
-    await page.goto(LOGIN_URL, { waitUntil: "networkidle2" });
+    try {
+      await page.goto(LOGIN_URL, { waitUntil: "networkidle2", timeout: NAV_TIMEOUT });
+    } catch (error) {
+      // A remote browser on a slow link can miss the networkidle window even
+      // though the login page is up; keep going and let the token race decide.
+      if (!page.url().includes("accounts.feishu.cn")) {
+        throw error;
+      }
+    }
 
     const token = await tokenPromise;
     const qrData = JSON.stringify({ qrlogin: { token } });
@@ -81,10 +73,7 @@ export async function loginWithQR(): Promise<string> {
     const cdp = await page.createCDPSession();
     await cdp.send("Page.enable");
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error("扫码超时")),
-        SCAN_TIMEOUT,
-      );
+      const timer = setTimeout(() => reject(new Error("扫码超时")), SCAN_TIMEOUT);
       cdp.once("Page.frameStartedLoading", () => {
         clearTimeout(timer);
         resolve();
@@ -104,7 +93,7 @@ export async function loginWithQR(): Promise<string> {
 
     return cookieString;
   } finally {
-    await browser.close();
+    await session.close();
   }
 }
 

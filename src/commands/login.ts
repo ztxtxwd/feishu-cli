@@ -2,18 +2,35 @@ import chalk from "chalk";
 import ora from "ora";
 import { loginWithQR } from "../lib/browser.js";
 import { addProfile } from "../lib/store.js";
+import type { BrowserProvider } from "../lib/browser/index.js";
 import type { Profile } from "../lib/types.js";
 
-export async function loginCommand(name: string): Promise<void> {
+export interface LoginCommandOptions {
+  provider: BrowserProvider;
+}
+
+export async function loginCommand(
+  name: string,
+  options: LoginCommandOptions = { provider: "local" },
+): Promise<void> {
   console.log(chalk.blue(`正在为 profile "${name}" 启动登录流程...\n`));
 
-  const spinner = ora("启动浏览器...").start();
+  const spinner = ora(
+    options.provider === "cloudflare"
+      ? "申请 Cloudflare 远程浏览器..."
+      : "启动浏览器...",
+  ).start();
 
   let cookies: string;
   try {
     spinner.text = "等待飞书登录页面加载...";
-    spinner.stop();
-    cookies = await loginWithQR();
+    cookies = await loginWithQR({
+      provider: options.provider,
+      onBrowserReady: (session) => {
+        spinner.stop();
+        console.log(chalk.gray(`浏览器：${session.describe}\n`));
+      },
+    });
   } catch (error) {
     spinner.fail("登录失败");
     const message = error instanceof Error ? error.message : String(error);

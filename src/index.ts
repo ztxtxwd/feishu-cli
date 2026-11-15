@@ -7,6 +7,8 @@ import { listCommand } from "./commands/list.js";
 import { useCommand } from "./commands/use.js";
 import { whoamiCommand } from "./commands/whoami.js";
 import { cookieCommand } from "./commands/cookie.js";
+import { BROWSER_PROVIDERS, parseBrowserProvider } from "./lib/browser/index.js";
+import type { BrowserProvider } from "./lib/browser/index.js";
 
 const program = new Command();
 
@@ -18,9 +20,21 @@ program
 program
   .command("login [name]")
   .description("通过扫码登录飞书，保存凭据到指定 profile")
-  .action(async (name?: string) => {
+  .option(
+    "--browser <provider>",
+    `浏览器来源：${BROWSER_PROVIDERS.join(" | ")}（也可用 FEISHU_BROWSER 环境变量）`,
+    process.env.FEISHU_BROWSER ?? "local",
+  )
+  .action(async (name: string | undefined, options: { browser: string }) => {
     const profileName = name ?? "default";
-    await loginCommand(profileName);
+    let provider: BrowserProvider;
+    try {
+      provider = parseBrowserProvider(options.browser);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    }
+    await loginCommand(profileName, { provider });
   });
 
 program
